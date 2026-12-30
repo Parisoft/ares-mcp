@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""End-to-end test for the ares-mcp MCP server.
+"""End-to-end test for the ares-mcp multi-system MCP server.
 
 Spawns `ares-mcp mcp`, speaks newline-delimited JSON-RPC 2.0 over stdio, and
-drives the full workflow:
+drives the full workflow across Nintendo 64 (n64), Sega Mega Drive (md), and
+Neo Geo Pocket Color (ngpc):
 
     initialize -> notifications/initialized -> tools/list
-    -> n64_load -> n64_run -> n64_screenshot -> n64_log -> n64_status
-    -> error paths (unknown tool, unknown method)
+    -> ares_load -> ares_run -> ares_screenshot -> ares_input -> ares_log
+    -> ares_status (plus legacy n64_* alias check)
+    -> error paths (unknown tool, unknown method, pause while stopped)
 
-By default it loads the generated green.z64 and verifies the rendered frame
-actually shows the green field + white box (decoding the PNG, which nall
-encodes as an uncompressed/stored-block zlib stream). With --rom you can point
-it at any ROM (e.g. a commercial one) and --no-check skips the pixel checks.
+By default (--system all), it generates clean-room test ROMs in a temporary
+directory for all three systems and verifies rendered pixels, dimensions,
+controller input round-trips, and clean shutdown.
 
 Usage:
-    mcp_client.py [--rom PATH] [--bin PATH] [--no-check] [--frames N]
+    mcp_client.py [--system {all,n64,md,ngpc}] [--rom PATH] [--bios PATH]
+                  [--bin PATH] [--no-check] [--frames N]
 """
 
 import argparse
 import base64
 import json
 import os
-import re
 import struct
 import subprocess
 import sys
@@ -129,17 +130,182 @@ def expect(cond, what):
     print(f'  ok: {what}')
 
 
+def run_generator(script_name, *args):
+    script = os.path.join(REPO, 'mcp', 'test', script_name)
+    res = subprocess.run([sys.executable, script, *args], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f'{script_name} failed: {res.stderr or res.stdout}')
+
+
+def check_not_black(rows, width, height, bpp, label):
+    nonblack = 0
+    for y in range(0, height, 4):
+        for x in range(0, width, 4):
+            r_, g_, b_ = pixel(rows, bpp, x, y)
+            if r_ >= 0x10 or g_ >= 0x10 or b_ >= 0x10:
+                nonblack += 1
+    expect(nonblack > 0, f'{label}: frame is not fully black')
+
+
+def take_screenshot(client, shot_path, label):
+    result = client.call('ares_screenshot', {'path': shot_path})
+    image = next((i for i in result['content'] if i['type'] == 'image'), None)
+    expect(image is not None, f'{label}: screenshot returned an image content item')
+    expect(image['mimeType'] == 'image/png', f'{label}: mimeType is image/png')
+    png = base64.b64decode(image['data'])
+    expect(os.path.isfile(shot_path) and open(shot_path, 'rb').read() == png,
+           f'{label}: inline PNG matches saved file')
+    width, height, rows, bpp = decode_png(png)
+    print(f'  [{label}] frame: {width}x{height} ({bpp} bytes/pixel)')
+    check_not_black(rows, width, height, bpp, label)
+    return width, height, rows, bpp
+
+
+def test_n64(client, rom, scratch, frames, no_check):
+    print('\n--- Testing N64 ---')
+    result = client.call('ares_load', {'rom': rom, 'save_dir': scratch})
+    print(f'  load: {client.text_of(result)}')
+
+    result = client.call('ares_run', {'frames': frames})
+    text = client.text_of(result)
+    print(f'  run:  {text}')
+    expect(f'Ran {frames} frames' in text, 'n64: run reported requested frame count')
+
+    width, height, rows, bpp = take_screenshot(client, os.path.join(scratch, 'n64.png'), 'n64')
+
+    if not no_check:
+        green = white = black = sampled = 0
+        for y in range(0, height, 2):
+            for x in range(0, width, 2):
+                sampled += 1
+                r_, g_, b_ = pixel(rows, bpp, x, y)
+                if r_ < 0x40 and g_ > 0xC0 and b_ < 0x40:
+                    green += 1
+                elif r_ > 0xF0 and g_ > 0xF0 and b_ > 0xF0:
+                    white += 1
+                elif r_ < 0x10 and g_ < 0x10 and b_ < 0x10:
+                    black += 1
+        expect(black != sampled, 'n64: frame is not all black')
+        expect(green > sampled * 0.10, f'n64: green band rendered (green={green}/{sampled})')
+        expect(white > sampled * 0.03, f'n64: white box rendered (white={white}/{sampled})')
+
+    result = client.call('ares_input', {'control': 'start', 'action': 'tap'})
+    expect('ok' in client.text_of(result).lower(), 'n64: ares_input start tap accepted')
+    client.call('ares_input', {'control': 'a', 'action': 'press'})
+    client.call('ares_input', {'control': 'a', 'action': 'release'})
+    client.call('ares_input', {'control': 'y', 'action': 'press', 'value': 80})
+    client.call('ares_input', {'control': 'y', 'action': 'release'})
+    try:
+        client.call('ares_input', {'control': 'nope', 'action': 'tap'})
+        expect(False, 'n64: unknown control should be a tool error')
+    except RuntimeError as e:
+        expect('unknown control' in str(e), 'n64: rejects unknown control')
+
+    result = client.call('ares_log', {'limit': 50})
+    logtext = client.text_of(result)
+    expect(logtext.strip() != '(log is empty)', 'n64: log is not empty')
+    expect('loaded' in logtext.lower(), 'n64: log mentions ROM load')
+    expect(client.call('ares_log', {'limit': 10, 'filter': 'ZQX_NOT_THERE'})['content'][0]['text'] == '(log is empty)',
+           'n64: log filter returns empty for non-matching filter')
+
+    status = json.loads(client.text_of(client.call('ares_status')))
+    expect(status['loaded'] is True, 'n64: status.loaded')
+    expect(status['system'] == 'n64', 'n64: status.system == n64')
+    expect(status['frames'] >= frames, 'n64: status.frames >= requested')
+    expect(status['running'] is False, 'n64: core stopped after ares_run')
+
+    legacy_status = json.loads(client.text_of(client.call('n64_status')))
+    expect(legacy_status['system'] == 'n64', 'n64: legacy n64_status alias works')
+
+
+def test_md(client, rom, scratch, frames, no_check):
+    print('\n--- Testing Sega Mega Drive ---')
+    result = client.call('ares_load', {'rom': rom, 'save_dir': scratch})
+    print(f'  load: {client.text_of(result)}')
+
+    result = client.call('ares_run', {'frames': frames})
+    text = client.text_of(result)
+    print(f'  run:  {text}')
+    expect(f'Ran {frames} frames' in text, 'md: run reported requested frame count')
+
+    width, height, rows, bpp = take_screenshot(client, os.path.join(scratch, 'md.png'), 'md')
+
+    if not no_check:
+        green = sampled = 0
+        for y in range(0, height, 4):
+            for x in range(0, width, 4):
+                sampled += 1
+                r_, g_, b_ = pixel(rows, bpp, x, y)
+                if r_ < 0x40 and g_ > 0xC0 and b_ < 0x40:
+                    green += 1
+        expect(green > sampled * 0.50, f'md: green backdrop rendered (green={green}/{sampled})')
+
+    for ctrl in ('start', 'a', 'c', 'x', 'mode'):
+        result = client.call('ares_input', {'control': ctrl, 'action': 'tap'})
+        expect('ok' in client.text_of(result).lower(), f'md: ares_input {ctrl} tap accepted')
+    try:
+        client.call('ares_input', {'control': 'nope', 'action': 'tap'})
+        expect(False, 'md: unknown control should be a tool error')
+    except RuntimeError as e:
+        expect('unknown control' in str(e), 'md: rejects unknown control')
+
+    status = json.loads(client.text_of(client.call('ares_status')))
+    expect(status['loaded'] is True, 'md: status.loaded')
+    expect(status['system'] == 'md', 'md: status.system == md')
+    expect(status['frames'] >= frames, 'md: status.frames >= requested')
+    expect(status['running'] is False, 'md: core stopped after ares_run')
+
+
+def test_ngpc(client, rom, bios, scratch, frames, no_check):
+    print('\n--- Testing Neo Geo Pocket Color ---')
+    result = client.call('ares_load', {'rom': rom, 'bios': bios, 'save_dir': scratch})
+    print(f'  load: {client.text_of(result)}')
+
+    result = client.call('ares_run', {'frames': frames})
+    text = client.text_of(result)
+    print(f'  run:  {text}')
+    expect(f'Ran {frames} frames' in text, 'ngpc: run reported requested frame count')
+
+    width, height, rows, bpp = take_screenshot(client, os.path.join(scratch, 'ngpc.png'), 'ngpc')
+    expect(width == 160 and height == 152, f'ngpc: frame dimensions 160x152 (got {width}x{height})')
+
+    if not no_check:
+        green = sampled = 0
+        for y in range(0, height, 4):
+            for x in range(0, width, 4):
+                sampled += 1
+                r_, g_, b_ = pixel(rows, bpp, x, y)
+                if r_ < 0x40 and g_ > 0xC0 and b_ < 0x40:
+                    green += 1
+        expect(green > sampled * 0.50, f'ngpc: green background rendered (green={green}/{sampled})')
+
+    for ctrl in ('a', 'b', 'option', 'up'):
+        result = client.call('ares_input', {'control': ctrl, 'action': 'tap'})
+        expect('ok' in client.text_of(result).lower(), f'ngpc: ares_input {ctrl} tap accepted')
+    try:
+        client.call('ares_input', {'control': 'nope', 'action': 'tap'})
+        expect(False, 'ngpc: unknown control should be a tool error')
+    except RuntimeError as e:
+        expect('unknown control' in str(e), 'ngpc: rejects unknown control')
+
+    status = json.loads(client.text_of(client.call('ares_status')))
+    expect(status['loaded'] is True, 'ngpc: status.loaded')
+    expect(status['system'] == 'ngpc', 'ngpc: status.system == ngpc')
+    expect(status['frames'] >= frames, 'ngpc: status.frames >= requested')
+    expect(status['running'] is False, 'ngpc: core stopped after ares_run')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--rom', default=os.path.join(REPO, 'mcp', 'test', 'green.z64'))
+    ap.add_argument('--system', choices=('all', 'n64', 'md', 'ngpc'), default='all')
+    ap.add_argument('--rom', help='ROM path (used when --system is a single core)')
+    ap.add_argument('--bios', help='NGPC BIOS path (optional for --system all; synthetic BIOS generated)')
     ap.add_argument('--bin', default=os.path.join(REPO, 'build', 'rundir', 'bin', 'ares-mcp'))
-    ap.add_argument('--frames', type=int, default=120)
+    ap.add_argument('--frames', type=int, default=60)
     ap.add_argument('--no-check', action='store_true', help='skip pixel-content checks (arbitrary ROMs)')
     args = ap.parse_args()
 
-    rom = os.path.abspath(args.rom)
     scratch = tempfile.mkdtemp(prefix='ares-mcp-e2e-')
-    print(f'ROM:      {rom}')
     print(f'binary:   {args.bin}')
     print(f'scratch:  {scratch}')
 
@@ -166,112 +332,60 @@ def main():
     # 2) tools/list
     r = client.request('tools/list')
     tools = {t['name']: t for t in r['result']['tools']}
-    expected = {'n64_status', 'n64_load', 'n64_run', 'n64_input', 'n64_screenshot',
-                'n64_log', 'n64_record', 'n64_pause', 'n64_resume', 'n64_stop'}
+    expected = {'ares_status', 'ares_load', 'ares_run', 'ares_input', 'ares_screenshot',
+                'ares_log', 'ares_record', 'ares_pause', 'ares_resume', 'ares_stop'}
     expect(expected <= set(tools), f'tools/list has all {len(expected)} tools')
     expect(all('inputSchema' in t and t['inputSchema'].get('type') == 'object' for t in tools.values()),
            'every tool has an object inputSchema')
 
-    # 3) load
-    result = client.call('n64_load', {'rom': rom, 'save_dir': scratch})
-    print(f'  load: {client.text_of(result)}')
+    status = json.loads(client.text_of(client.call('ares_status')))
+    expect(set(status.get('supported_systems', [])) == {'n64', 'md', 'ngpc'},
+           'status advertises supported_systems n64, md, ngpc')
 
-    # 4) run
-    result = client.call('n64_run', {'frames': args.frames})
-    text = client.text_of(result)
-    print(f'  run:  {text}')
-    expect(f'Ran {args.frames} frames' in text, 'run reported the requested frame count')
+    # 3) per-system tests
+    if args.system in ('all', 'n64'):
+        if args.rom and args.system == 'n64':
+            n64_rom = os.path.abspath(args.rom)
+        else:
+            n64_rom = os.path.join(scratch, 'green.z64')
+            run_generator('make_green_rom.py', os.path.join(REPO, 'mcp', 'test', 'ipl3_seed.bin'), n64_rom)
+        n64_frames = args.frames if args.system == 'n64' else max(args.frames, 120)
+        test_n64(client, n64_rom, scratch, n64_frames, args.no_check)
 
-    # 5) screenshot
-    shot_path = os.path.join(scratch, 'shot.png')
-    result = client.call('n64_screenshot', {'path': shot_path})
-    image = next((i for i in result['content'] if i['type'] == 'image'), None)
-    expect(image is not None, 'screenshot returned an image content item')
-    expect(image['mimeType'] == 'image/png', 'mimeType is image/png')
-    png = base64.b64decode(image['data'])
-    expect(os.path.isfile(shot_path) and open(shot_path, 'rb').read() == png,
-           'inline PNG matches the saved file')
+    if args.system in ('all', 'md'):
+        if args.rom and args.system == 'md':
+            md_rom = os.path.abspath(args.rom)
+        else:
+            md_rom = os.path.join(scratch, 'test.md')
+            run_generator('make_md_test_rom.py', md_rom)
+        test_md(client, md_rom, scratch, args.frames, args.no_check)
 
-    # always: a fully black frame means the core produced no video — that is
-    # a boot failure, whatever the ROM is (catches the commercial-ROM stall)
-    width, height, rows, bpp = decode_png(png)
-    print(f'  frame: {width}x{height} ({bpp} bytes/pixel)')
-    nonblack = 0
-    for y in range(0, height, 4):
-        for x in range(0, width, 4):
-            r_, g_, b_ = pixel(rows, bpp, x, y)
-            if r_ >= 0x10 or g_ >= 0x10 or b_ >= 0x10:
-                nonblack += 1
-    expect(nonblack > 0, 'frame is not fully black')
+    if args.system in ('all', 'ngpc'):
+        if args.rom and args.system == 'ngpc':
+            ngpc_rom = os.path.abspath(args.rom)
+            ngpc_bios = os.path.abspath(args.bios) if args.bios else None
+            if not ngpc_bios:
+                raise RuntimeError('--bios is required with --system ngpc --rom')
+        else:
+            ngpc_bios = os.path.join(scratch, 'ngpc-bios.rom')
+            ngpc_rom = os.path.join(scratch, 'test.ngpc')
+            run_generator('make_ngpc_test_rom.py', ngpc_bios, ngpc_rom)
+        test_ngpc(client, ngpc_rom, ngpc_bios, scratch, args.frames, args.no_check)
 
-    if not args.no_check:
-        # the green ROM fills RDRAM 0x80100000-0x8012C000 (a green band across
-        # the top ~93 rows) and draws a white box (120 rows x 240 cols) at
-        # ~x208/y192; the rest of the screen stays black
-        green = white = black = sampled = 0
-        for y in range(0, height, 2):
-            for x in range(0, width, 2):
-                sampled += 1
-                r_, g_, b_ = pixel(rows, bpp, x, y)
-                if r_ < 0x40 and g_ > 0xC0 and b_ < 0x40:
-                    green += 1
-                elif r_ > 0xF0 and g_ > 0xF0 and b_ > 0xF0:
-                    white += 1
-                elif r_ < 0x10 and g_ < 0x10 and b_ < 0x10:
-                    black += 1
-        expect(black != sampled, 'frame is not all black')
-        expect(green > sampled * 0.10, f'green band rendered (green={green}/{sampled} sampled)')
-        expect(white > sampled * 0.03, f'white box rendered (white={white}/{sampled} sampled)')
-
-    # 5b) controller input (n64_input): tap, press/release, axis, and bad input.
-    # Runs after the frame checks so a game that reacts to the inputs cannot
-    # disturb the frame that was just verified.
-    result = client.call('n64_input', {'control': 'start', 'action': 'tap'})
-    print(f'  input: {client.text_of(result)}')
-    expect('ok' in client.text_of(result).lower(), 'n64_input start tap accepted')
-
-    client.call('n64_input', {'control': 'a', 'action': 'press'})
-    client.call('n64_input', {'control': 'a', 'action': 'release'})
-    client.call('n64_input', {'control': 'y', 'action': 'press', 'value': 80})
-    client.call('n64_input', {'control': 'y', 'action': 'release'})
-    print('  input: press/release + axis round-trips ok')
-
+    # 4) pause on stopped core is a graceful error
     try:
-        client.call('n64_input', {'control': 'nope', 'action': 'tap'})
-        expect(False, 'unknown control should be a tool error')
+        client.call('ares_pause')
+        expect(False, 'ares_pause should fail while stopped')
     except RuntimeError as e:
-        expect('unknown control' in str(e), 'n64_input rejects an unknown control')
+        expect('not running' in str(e), 'ares_pause on stopped core reports a tool error')
 
-    # 6) log
-    result = client.call('n64_log', {'limit': 50})
-    logtext = client.text_of(result)
-    expect(logtext.strip() != '(log is empty)', 'log is not empty')
-    expect('loaded' in logtext.lower(), 'log mentions the ROM load')
-    expect(client.call('n64_log', {'limit': 10, 'filter': 'ZQX_NOT_THERE'})['content'][0]['text'] == '(log is empty)',
-           'log filter returns empty for a non-matching filter')
-
-    # 7) status
-    result = client.call('n64_status')
-    status = json.loads(client.text_of(result))
-    print(f'  status: {json.dumps(status)}')
-    expect(status['loaded'] is True, 'status.loaded')
-    expect(status['frames'] >= args.frames, 'status.frames >= requested')
-    expect(status['running'] is False, 'core stopped after n64_run (default stop=true)')
-
-    # 8) pause / resume / stop on a stopped core are graceful errors
-    try:
-        client.call('n64_pause')
-        expect(False, 'n64_pause should fail while stopped')
-    except RuntimeError as e:
-        expect('not running' in str(e), 'n64_pause on stopped core reports a tool error')
-
-    # 9) error paths
+    # 5) error paths
     r = client.request('tools/call', {'name': 'no_such_tool', 'arguments': {}})
     expect(r.get('error', {}).get('code') == -32602, 'unknown tool -> -32602')
     r = client.request('bogus/method', {})
     expect(r.get('error', {}).get('code') == -32601, 'unknown method -> -32601')
 
-    # 10) clean shutdown on EOF
+    # 6) clean shutdown on EOF
     proc.stdin.close()
     proc.wait(timeout=60)
     expect(proc.returncode == 0, f'server exited cleanly (rc={proc.returncode})')
@@ -285,8 +399,7 @@ if __name__ == '__main__':
         sys.exit(main())
     except Exception as e:
         print(f'\nFAIL: {e}')
-        # dump the last server log lines from the e2e scratch dir
-        for f in os.listdir(tempfile.gettempdir()):
+        for f in sorted(os.listdir(tempfile.gettempdir()), reverse=True):
             if f.startswith('ares-mcp-e2e-'):
                 log = os.path.join(tempfile.gettempdir(), f, 'server-stderr.log')
                 if os.path.isfile(log):

@@ -4,16 +4,16 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCO
 
 project(ares VERSION ${ARES_VERSION_CANONICAL})
 
-option(ARES_BUILD_MCP "Build the headless N64 MCP server (no GUI, no SDL, no X server)" OFF)
+option(ARES_BUILD_MCP "Build the headless MCP server (N64, Mega Drive, Neo Geo Pocket Color; no GUI, no SDL, no X server)" OFF)
 
 if(ARES_BUILD_MCP)
-  # The headless MCP server only needs the N64 core. It builds without the
-  # GUI toolkit (hiro), the SDL-based output layer (ruby), the desktop
-  # application, and the prebuilt ares-deps payload (which exists primarily
-  # for SDL/Qt/GTK).
+  # The headless MCP server builds the N64, Mega Drive, and Neo Geo Pocket Color
+  # cores without the GUI toolkit (hiro), the SDL-based output layer (ruby),
+  # the desktop application, and the prebuilt ares-deps payload (which exists
+  # primarily for SDL/Qt/GTK).
   set(ARES_SKIP_DEPS ON CACHE BOOL "Do not fetch prebuilt dependencies" FORCE)
   set(ARES_ENABLE_CHD OFF CACHE BOOL "Enable CHD format support via libchdr" FORCE)
-  set(ARES_CORES "n64" CACHE STRING "List of systems to be built by the project" FORCE)
+  set(ARES_CORES n64 md ngp CACHE STRING "List of systems to be built by the project" FORCE)
 endif()
 
 include(compilerconfig)

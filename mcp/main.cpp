@@ -26,7 +26,7 @@ auto utoa(u64 value) -> string {
 
 auto usage() -> void {
   print(
-    "ares-mcp — headless N64 core host (MCP server)\n",
+    "ares-mcp — headless multi-system core host (N64, Mega Drive, Neo Geo Pocket Color)\n",
     "\n",
     "Usage:\n",
     "  ares-mcp mcp [options]     Run as an MCP (Model Context Protocol) server\n",
@@ -36,16 +36,21 @@ auto usage() -> void {
     "  --verbose                  Echo protocol traffic to stderr\n",
     "\n",
     "Options:\n",
-    "  --rom <path>              N64 ROM to load (.z64/.n64/.v64)\n",
+    "  --rom <path>              ROM to load (.z64/.n64/.v64, .md/.gen/.smd/.bin, .ngpc/.ngc)\n",
+    "  --system <auto|n64|md|ngpc>  System override (default: auto-detect from extension)\n",
     "  --save-dir <dir>          Directory for save files (default: current directory)\n",
-    "  --region <auto|ntsc|pal>  Region override (default: from the ROM header)\n",
-    "  --expansion               Emulate the 8MB Expansion Pak\n",
-    "  --homebrew                Enable homebrew mode (emux extensions)\n",
-    "  --deterministic           Deterministic entropy (reproducible runs)\n",
-    "  --interpreter             Force the CPU/RSP interpreter (no recompiler)\n",
-    "  --gpu                     Enable Vulkan/paraLLEl RDP rendering (needs a GPU)\n",
-    "  --gdb-port <port>         Open the GDB remote debug server on 127.0.0.1:<port>\n",
-    "  --await-debugger          Hold execution until a GDB client connects\n",
+    "  --region <auto|ntsc|ntsc-u|ntsc-j|pal>  Region override (default: from ROM header)\n",
+    "  --bios <path>             NGPC BIOS ROM path (or set ARES_NGPC_BIOS)\n",
+    "  --fast-boot               NGPC: skip the BIOS boot animation\n",
+    "  --tmss                    Mega Drive: enable the TMSS boot ROM check\n",
+    "  --controller <6-button|3-button>  Mega Drive controller type (default: 6-button)\n",
+    "  --expansion               N64: emulate the 8MB Expansion Pak\n",
+    "  --homebrew                N64: enable homebrew mode (emux extensions)\n",
+    "  --deterministic           N64: deterministic entropy (reproducible runs)\n",
+    "  --interpreter             N64: force the CPU/RSP interpreter (no recompiler)\n",
+    "  --gpu                     N64: enable Vulkan/paraLLEl RDP rendering (needs a GPU)\n",
+    "  --gdb-port <port>         N64: open the GDB remote debug server on 127.0.0.1:<port>\n",
+    "  --await-debugger          N64: hold execution until a GDB client connects\n",
     "  --frames <n>              Stop after n frames (default: until interrupted)\n",
     "  --screenshot <path>       Save the final frame as a PNG\n",
     "  --wav <path>              Record audio to a WAV file\n",
@@ -80,10 +85,16 @@ auto run(nall::Arguments args) -> int {
     print("ares-mcp: --rom <path> is required");
     return 1;
   }
+  args.take("--system", options.system);
+  if(options.system == "auto") options.system = {};
   args.take("--save-dir", options.saveDir);
   if(!options.saveDir) options.saveDir = ".";
   args.take("--region", options.region);
   if(options.region == "auto") options.region = {};
+  args.take("--bios", options.bios);
+  options.fastBoot = args.take("--fast-boot");
+  options.tmss = args.take("--tmss");
+  if(args.take("--controller", value)) options.controllerType = value;
   options.expansionPak = args.take("--expansion");
   options.homebrew = args.take("--homebrew");
   options.deterministic = args.take("--deterministic");
@@ -113,11 +124,19 @@ auto run(nall::Arguments args) -> int {
   signal(SIGTERM, onSignal);
 
   host.power();
-  print("game:  ", host.gameName());
-  print("region: ", host.region(), "  expansion: ", options.expansionPak ? "on" : "off",
-        "  homebrew: ", options.homebrew ? "on" : "off",
-        "  gpu: ", options.gpu ? "on" : "off",
-        "  recompiler: ", options.recompiler ? "on" : "off");
+  print("system: ", host.systemName(), " (", mcp::CoreHost::systemId(host.system()), ")");
+  print("game:   ", host.gameName());
+  if(host.system() == mcp::CoreHost::System::N64) {
+    print("region: ", host.region(), "  expansion: ", options.expansionPak ? "on" : "off",
+          "  homebrew: ", options.homebrew ? "on" : "off",
+          "  gpu: ", options.gpu ? "on" : "off",
+          "  recompiler: ", options.recompiler ? "on" : "off");
+  } else if(host.system() == mcp::CoreHost::System::MegaDrive) {
+    print("region: ", host.region(), "  tmss: ", options.tmss ? "on" : "off",
+          "  controller: ", options.controllerType);
+  } else if(host.system() == mcp::CoreHost::System::NeoGeoPocketColor) {
+    print("region: ", host.region(), "  fast-boot: ", options.fastBoot ? "on" : "off");
+  }
   print(host.gdbStatus());
 
   if(stateIn) {

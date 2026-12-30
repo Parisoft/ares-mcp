@@ -14,6 +14,10 @@ namespace mcp {
 // platform->video(), which we hook to grab screenshots.
 
 struct Platform : ares::Platform {
+  // Attach/detach hooks for core nodes (used to track active audio streams).
+  std::function<void(ares::Node::Object)> onAttach{};
+  std::function<void(ares::Node::Object)> onDetach{};
+
   // Route each node to its vfs::directory (system pak, game pak, save paks).
   std::function<std::shared_ptr<vfs::directory>(ares::Node::Object)> onPak{};
 
@@ -23,17 +27,31 @@ struct Platform : ares::Platform {
   // Core status messages (e.g. "Vulkan Disabled: No RDP rendering support").
   std::function<void(string message)> onStatus{};
 
-  // Latest composited video frame (ARGB8888, packed).
-  std::function<void(const u32* data, u32 width, u32 height)> onVideo{};
+  // Latest composited video frame (ARGB8888, pitch in bytes).
+  std::function<void(const u32* data, u32 pitch, u32 width, u32 height)> onVideo{};
+
+  // Refresh rate hint reported by the core's video node.
+  std::function<void(double)> onRefreshRate{};
+
+  // Audio stream notification when resampled frames are pending.
+  std::function<void(ares::Node::Audio::Stream)> onAudio{};
 
   // Core events (homebrew XIOCTL fast-forward / exit, etc.).
   std::function<void(ares::Event)> onEvent{};
 
   // Controller input state: the core samples every button/axis of each
-  // connected controller through input() whenever the game polls (see
-  // Gamepad::read()). The desktop UI reports physical controllers here; the
-  // MCP host reports the state set by n64_input.
+  // connected controller through input() whenever the game polls.
+  // The desktop UI reports physical controllers here; the MCP host reports
+  // the state set by ares_input.
   std::function<void(ares::Node::Input::Input)> onInput{};
+
+  auto attach(ares::Node::Object node) -> void override {
+    if(onAttach) onAttach(node);
+  }
+
+  auto detach(ares::Node::Object node) -> void override {
+    if(onDetach) onDetach(node);
+  }
 
   auto pak(ares::Node::Object node) -> std::shared_ptr<vfs::directory> override {
     return onPak ? onPak(node) : nullptr;
@@ -49,12 +67,16 @@ struct Platform : ares::Platform {
   }
 
   auto video(ares::Node::Video::Screen, const u32* data, u32 pitch, u32 width, u32 height) -> void override {
-    if(onVideo) onVideo(data, width, height);
+    if(onVideo) onVideo(data, pitch, width, height);
   }
 
-  // Audio is consumed directly from the AI stream (see CoreHost::audioLoop);
-  // the core only uses this callback to signal that samples are pending.
-  auto audio(ares::Node::Audio::Stream) -> void override {}
+  auto refreshRateHint(double refreshRate) -> void override {
+    if(onRefreshRate) onRefreshRate(refreshRate);
+  }
+
+  auto audio(ares::Node::Audio::Stream stream) -> void override {
+    if(onAudio) onAudio(stream);
+  }
 
   auto event(ares::Event event) -> void override {
     if(onEvent) onEvent(event);

@@ -8,8 +8,9 @@
 namespace mcp {
 
 // MCP (Model Context Protocol) server: newline-delimited JSON-RPC 2.0 over
-// stdin/stdout. Exposes the headless N64 core as MCP tools so a language
-// model can load ROMs, run frames, capture video/audio, and read logs.
+// stdin/stdout. Exposes the headless N64, Sega Mega Drive, and Neo Geo Pocket
+// Color cores as MCP tools so a language model can load ROMs, run frames,
+// capture video/audio, and read logs.
 //
 // stdout carries protocol messages ONLY; every diagnostic goes to stderr.
 //
